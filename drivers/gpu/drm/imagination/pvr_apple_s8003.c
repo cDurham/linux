@@ -566,9 +566,9 @@ struct pvr_apple_s8003 {
 
 	struct s8003_idle idle;
 
-	/* The A8: the smallest PM pool a stall taught; the VM of the last geometry job */
+	/* The A8: the smallest PM pool a stall taught; the VMs of the last geometry and fragment jobs */
 	u32 t7000_pm_floor;
-	struct s8003_vm *t7000_geom_vm;
+	struct s8003_vm *t7000_geom_vm, *t7000_frag_vm;
 	bool t7000_mmu_arm;		/* a lockup event came from the MMU-fault arm */
 	/*
 	 * The A8's job timeline (debugfs apple_jobs), per engine: the system
@@ -2022,6 +2022,8 @@ static void pvr_apple_s8003_vm_fini(struct pvr_apple *apple, struct pvr_vm_conte
 		s->pm_last = NULL;
 	if (s->t7000_geom_vm == vm)
 		s->t7000_geom_vm = NULL;
+	if (s->t7000_frag_vm == vm)
+		s->t7000_frag_vm = NULL;
 	if (s->pm_prev == vm)
 		s->pm_prev = NULL;
 	s8003_wb_sets_update(s);
@@ -2729,6 +2731,28 @@ static bool pvr_apple_s8003_vm_evictable(struct pvr_apple *apple,
 		if (!s8003_pm_idle(apple, &vm->pm[i]))
 			return false;
 	return true;
+}
+
+/*
+ * The A8's: an idle VM's BOs may go unless the firmware can still reach
+ * them without a new job. That is the VM of the last geometry job, whose
+ * scene may be open, and the VM of the last fragment job: a partial render
+ * reads its record until the next fragment job replaces it
+ * (t7000_submit_geom()). The PM set is kernel-pinned and never evicted.
+ * With the firmware stopped nothing reads at all; the next start knows no
+ * VM (s8003_jobs_reset()), as while it boots.
+ */
+static bool t7000_vm_evictable(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	struct s8003_vm *vm = xa_load(&s->vms, (unsigned long)vm_ctx);
+
+	lockdep_assert_held(&apple->submit_lock);
+	if (!vm || READ_ONCE(apple->fault))
+		return false;
+	if (vm->attached != s->gen || !apple->booted)
+		return true;
+	return s->t7000_geom_vm != vm && s->t7000_frag_vm != vm;
 }
 
 static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
@@ -5538,6 +5562,10 @@ static void t7000_fill_ta(u8 *w, const struct t7000_soc *soc, const struct pvr_a
  * +0x118 and +0x4c0, set B at +0x540, two qwords per target, as Apple's
  * fillers 0x8475dbc and 0x844aeb0 write them).
  */
+/* TEST: skip tiles no draw touched, as Apple's kext does outside resolves; wrong for CLEAR passes until Mesa says which */
+static bool a8_skip_empty;
+module_param(a8_skip_empty, bool, 0644);
+
 static int t7000_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_apple_g5p_cmd_frag *cmd,
 			 const struct s8003_rt *rt, u64 rgn)
 {
@@ -5589,7 +5617,7 @@ static int t7000_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_ap
 	put32(w + 0x3bc, g->eot[1]);
 	put32(w + 0x3c0, g->eot[0]);
 	put32(w + 0x3c4, g->eot[2]);
-	put32(w + 0x3c8, 0x0001700f | BIT(17));	/* ISP_CTL; +PROCESS_EMPTY_TILES, as the A9 (0x0023000f) */
+	put32(w + 0x3c8, 0x0001700f | (a8_skip_empty ? 0 : BIT(17)));	/* ISP_CTL; +PROCESS_EMPTY_TILES, as the A9 (0x0023000f) */
 	put32(w + 0x3cc, 0x000001fc);
 	put32(w + 0x3d4, soc->word_3d4);
 	put64(w + 0x498, regs->isp_dbias_base);
@@ -6017,6 +6045,7 @@ static int t7000_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	put32(p + T7000_RCH_RING + ring * 4, addr + cmd_off);
 	put32(p + T7000_RCH_RING + ((ring + 1) % T7000_RCH_ENTRIES) * 4, j.w);
 	s->t7000_frag_w = w_off;
+	s->t7000_frag_vm = vm;
 
 	vm->t7000.open = false;
 	apple->frag_seq = seq;
@@ -7011,6 +7040,7 @@ const struct pvr_apple_chip pvr_apple_chip_t7000 = {
 	.events = pvr_apple_s8003_events,
 	.vm_init = pvr_apple_s8003_vm_init,
 	.vm_fini = pvr_apple_s8003_vm_fini,
+	.vm_evictable = t7000_vm_evictable,
 	.mmu_flush = pvr_apple_s8003_mmu_flush,
 	.irq_ack = pvr_apple_s8003_irq_ack,
 };
@@ -7022,7 +7052,7 @@ const struct pvr_apple_chip pvr_apple_chip_t7000 = {
  */
 const struct pvr_apple_chip pvr_apple_chip_s5l8960x = {
 	.fw_name = "apple/gfx-s5l8960x.bin",
-	.perf_state_max = 1,
+	.perf_state_max = 3,	/* TEST: start state by powervr.apple_perf_state=N; 1 is the proven one */
 	/*
 	 * No devfreq: on the J85 (iPad mini 2) its state changes time out
 	 * ("Fender power state 3 not reached", "dvfs failed (-110)", 33 in
@@ -7074,6 +7104,7 @@ const struct pvr_apple_chip pvr_apple_chip_s5l8960x = {
 	.events = pvr_apple_s8003_events,
 	.vm_init = pvr_apple_s8003_vm_init,
 	.vm_fini = pvr_apple_s8003_vm_fini,
+	.vm_evictable = t7000_vm_evictable,
 	.mmu_flush = pvr_apple_s8003_mmu_flush,
 	.irq_ack = pvr_apple_s8003_irq_ack,
 };
