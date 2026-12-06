@@ -4657,6 +4657,10 @@ static unsigned int a8_perf_max = 1;
 module_param(a8_perf_max, uint, 0644);
 MODULE_PARM_DESC(a8_perf_max, "A8: highest GPU performance state for firmware DVFS (1=365 MHz, 2=450 MHz, 3=500 MHz; default 1)");
 
+static unsigned int a7_util_target;
+module_param(a7_util_target, uint, 0644);
+MODULE_PARM_DESC(a7_util_target, "TEST A7: utilisation the firmware governor aims for, percent (1..100); 0 leaves the firmware's 95; takes effect on firmware boot");
+
 /*
  * The floor and ceiling the firmware's governor gets, from the start state
  * @q up. Only where the SoC data has the A8's perf records (a8_globals): the
@@ -4829,6 +4833,8 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 		put32(policy + t7000_policy_40[i][0], t7000_policy_40[i][1]);
 	for (i = 0; i < ARRAY_SIZE(t7000_policy_gov); i++)
 		put32(policy + t7000_policy_gov[i][0], t7000_policy_gov[i][1]);
+	if (!soc->a8_globals && READ_ONCE(a7_util_target))
+		put32(policy + 0x72c, clamp(READ_ONCE(a7_util_target), 1u, 100u));
 	put64(policy + 0x1008, arch_timer_read_counter());	/* the governor's last sample */
 
 	put32(control + 0x28, 1);
@@ -8252,15 +8258,6 @@ const struct pvr_apple_chip pvr_apple_chip_t7001 = {
 const struct pvr_apple_chip pvr_apple_chip_s5l8960x = {
 	.fw_name = "apple/gfx-s5l8960x.bin",
 	.perf_state_max = 1,
-	/*
-	 * No devfreq: on the J85 (iPad mini 2) its state changes time out
-	 * ("Fender power state 3 not reached", "dvfs failed (-110)", 33 in
-	 * 18 minutes of desktop use, one GPU hang), while a boot fixed in
-	 * state 1 ran without one. The A7 stays in state 1, as it has run on
-	 * every A7 so far. Drop this once Fender's state changes work on
-	 * the A7.
-	 */
-	.fixed_perf_state = true,
 	.geom_stream = &pvr_apple_g5p_cmd_geom_stream,
 	.frag_stream = &pvr_apple_g5p_cmd_frag_stream,
 	.geom_ext_type = PVR_STREAM_EXTHDR_TYPE_GEOM_G5P,

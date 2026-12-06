@@ -82,7 +82,7 @@ MODULE_PARM_DESC(apple_poll_us, "Apple A10: microseconds between job completion 
 #define PVR_APPLE_AUTOSUSPEND_MS	1000
 
 static unsigned int pvr_apple_perf_state;
-module_param_named(apple_perf_state, pvr_apple_perf_state, uint, 0444);
+module_param_named(apple_perf_state, pvr_apple_perf_state, uint, 0644);
 MODULE_PARM_DESC(apple_perf_state,
 		 "Apple A10: fixed GPU performance state, 1 (slowest) up; 0 (default) scales it with the load (devfreq), or runs the fastest without an OPP table");
 
@@ -191,7 +191,8 @@ static int pvr_apple_devfreq_target(struct device *dev, unsigned long *freq, u32
 
 	mutex_lock(&apple->perf_lock);
 	if (apple->booted && level != apple->perf_state) {
-		dev_dbg(dev, "performance state %u -> %u\n", apple->perf_state, level);
+		dev_info(dev, "chkb dvfs %u -> %u fender %#x\n", apple->perf_state, level,
+			 readl(apple->fender + FENDER_POWER_STATE));
 		err = pvr_apple_request_power_state(apple, level);
 	}
 	mutex_unlock(&apple->perf_lock);
