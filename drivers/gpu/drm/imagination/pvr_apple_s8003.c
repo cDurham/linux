@@ -8036,11 +8036,12 @@ static void t7000_irq_checked(struct pvr_apple *apple, unsigned int retired, boo
  * The backup completion check's period while jobs are pending (with the
  * interrupt taken): the firmware raises its interrupt some time after it
  * writes a job's stamp, and in one measurement the 250 us check found 71% of
- * the jobs first. A tunable, to measure the trade against CPU wake-ups.
+ * the jobs first. Their interrupts follow, so the check is only a safety net:
+ * with it and the fast period an A7 checked 1800 times a second for 65 jobs.
  */
-static unsigned int a8_poll_us = 250;
+static unsigned int a8_poll_us = 1000;
 module_param(a8_poll_us, uint, 0644);
-MODULE_PARM_DESC(a8_poll_us, "A8: backup completion check period in us while jobs are pending (20..1000, default 250)");
+MODULE_PARM_DESC(a8_poll_us, "A8: backup completion check period in us while jobs are pending (20..1000, default 1000)");
 
 static unsigned int t7000_poll_us(struct pvr_apple *apple)
 {
@@ -8726,12 +8727,7 @@ static const struct drm_pvr_heap t7000_heaps[] = {
 	.wait_deadline = true, \
 	.fault_skips_done = true, \
 	.irq_thread = true, \
-	/* \
-	 * Between the firmware's interrupts the completion check runs every \
-	 * 250 us while jobs are pending: the A9's 1 ms was a sixth of an A8 \
-	 * compute job's wall clock. Memory only: the stamps and the rings. \
-	 */ \
-	.irq_poll_us = 250, \
+	.irq_poll_us = 1000, \
 	.heaps = t7000_heaps, \
 	.read_gpu_id = pvr_apple_t7000_read_gpu_id, \
 	.report_fault = t7000_report_fault, \
@@ -8805,12 +8801,7 @@ const struct pvr_apple_chip pvr_apple_chip_s5l8960x = {
 	.wait_deadline = true,
 	.fault_skips_done = true,
 	.irq_thread = true,
-	/*
-	 * Between the firmware's interrupts the completion check runs every
-	 * 250 us while jobs are pending: the A9's 1 ms was a sixth of an A8
-	 * compute job's wall clock. Memory only: the stamps and the rings.
-	 */
-	.irq_poll_us = 250,
+	.irq_poll_us = 1000,
 	.heaps = t7000_heaps,
 	.read_gpu_id = pvr_apple_t7000_read_gpu_id,
 	.report_fault = t7000_report_fault,

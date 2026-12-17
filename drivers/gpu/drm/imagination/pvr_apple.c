@@ -1888,9 +1888,12 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 	 * period (1 ms on T8010/T8011) is only a fallback behind the
 	 * interrupt. Without one, poll with bounded exponential backoff from
 	 * apple_poll_us up to 250 us so short jobs finish promptly without
-	 * inflating devfreq busy time or waking the CPU at 10 kHz.
+	 * inflating devfreq busy time or waking the CPU at 10 kHz. With the
+	 * check in the interrupt's thread a finished job has an interrupt of
+	 * its own, so nothing is gained by checking fast in between.
 	 */
-	if (irq_on && !ktime_before(ktime_get(), READ_ONCE(apple->fast_until)))
+	if (irq_on && (apple->chip->irq_thread ||
+		       !ktime_before(ktime_get(), READ_ONCE(apple->fast_until))))
 		us = apple->chip->poll_us ? apple->chip->poll_us(apple) : apple->chip->irq_poll_us;
 	hrtimer_start(&apple->poll_timer, us_to_ktime(max(us, 10U)), HRTIMER_MODE_REL);
 }
