@@ -329,6 +329,12 @@ struct pvr_job_data {
 
 	/** @sync_op_count: Number of members of @sync_ops. */
 	u32 sync_op_count;
+
+	/** @bos: The buffer objects &drm_pvr_job.bos names, a reference on each. */
+	struct drm_gem_object **bos;
+
+	/** @bo_count: Number of members of @bos. */
+	u32 bo_count;
 };
 
 /*
@@ -337,8 +343,10 @@ struct pvr_job_data {
  * scans it out (drm_gem_plane_helper_prepare_fb()), and a compositor that
  * renders through Zink adds none to the buffers it imports, so the display
  * showed its frames before the GPU had drawn all of their tiles: windows below
- * and the wallpaper shone through. A job carries no list of the buffers it
- * uses, so its fence goes on every shared buffer of its VM, as a write fence.
+ * and the wallpaper shone through. A job need not name the buffers it uses,
+ * so its fence goes on every shared buffer its submission locked, as a write
+ * fence: those it names, and from time to time (pvr_vm_prepare_objects()) the
+ * others its VM maps without %DRM_PVR_VM_MAP_LISTED.
  * Jobs do not wait for those fences themselves: a compositor would then wait
  * for every client that maps one of its buffers.
  */
@@ -558,6 +566,9 @@ pvr_job_data_fini(struct pvr_job_data *job_data, u32 job_count)
 	for (u32 i = 0; i < job_count; i++) {
 		pvr_job_put(job_data[i].job);
 		kvfree(job_data[i].sync_ops);
+		for (u32 j = 0; j < job_data[i].bo_count; j++)
+			drm_gem_object_put(job_data[i].bos[j]);
+		kvfree(job_data[i].bos);
 	}
 }
 
@@ -600,6 +611,23 @@ static int pvr_job_data_init(struct pvr_device *pvr_dev,
 		}
 
 		job_data_out[i].sync_op_count = job_args[i].sync_ops.count;
+
+		if (job_args[i].bos.count &&
+		    (job_args[i].bos.stride != sizeof(u32) ||
+		     job_args[i].bos.count > DRM_PVR_JOB_MAX_BOS))
+			err = -EINVAL;
+		else
+			err = drm_gem_objects_lookup(from_pvr_file(pvr_file),
+						     u64_to_user_ptr(job_args[i].bos.array),
+						     job_args[i].bos.count,
+						     &job_data_out[i].bos);
+		if (err) {
+			*job_count = i;
+			i++;
+			goto err_cleanup;
+		}
+
+		job_data_out[i].bo_count = job_args[i].bos.count;
 
 		trace_pvr_job_create(pvr_dev, job_data_out[i].job, job_data_out[i].sync_op_count);
 	}
@@ -644,6 +672,10 @@ jobs_lock_all_objs(struct drm_exec *exec, struct pvr_job_data *job_data,
 		err = pvr_vm_prepare_objects(job->ctx->vm_ctx, exec);
 		if (err)
 			return err;
+		err = drm_exec_prepare_array(exec, job_data[i].bos, job_data[i].bo_count,
+					     job_count);
+		if (err)
+			return err;
 
 		/* A geometry and a fragment job of one submission share the HWRT
 		 * and each add a fence to it (update_job_resvs()). Reservations
@@ -678,12 +710,21 @@ prepare_job_resvs_for_each(struct drm_exec *exec, struct pvr_job_data *job_data,
 }
 
 static void
-update_job_resvs(struct pvr_job *job, struct drm_exec *exec)
+update_job_resvs(struct pvr_job_data *job_data, struct drm_exec *exec)
 {
+	struct pvr_job *job = job_data->job;
 	struct dma_fence *fence = &job->base.s_fence->finished;
 
 	dma_resv_add_fence(pvr_vm_get_dma_resv(job->ctx->vm_ctx), fence,
 			   DMA_RESV_USAGE_BOOKKEEP);
+
+	/*
+	 * What the job names stays mapped until the job is done
+	 * (pvr_vm_evict_bo()). First, so that a shared buffer's write fence
+	 * takes this one's slot.
+	 */
+	for (u32 i = 0; i < job_data->bo_count; i++)
+		dma_resv_add_fence(job_data->bos[i]->resv, fence, DMA_RESV_USAGE_BOOKKEEP);
 	if (pvr_device_is_apple(job->pvr_dev))
 		pvr_apple_add_shared_fences(exec, fence);
 
@@ -701,7 +742,7 @@ update_job_resvs_for_each(struct pvr_job_data *job_data, u32 job_count,
 			  struct drm_exec *exec)
 {
 	for (u32 i = 0; i < job_count; i++)
-		update_job_resvs(job_data[i].job, exec);
+		update_job_resvs(&job_data[i], exec);
 }
 
 static bool can_combine_jobs(struct pvr_job *a, struct pvr_job *b)
@@ -821,6 +862,7 @@ pvr_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 	struct drm_exec exec;
 	struct pvr_vm_context **vms = NULL;
 	u32 vm_count = 0;
+	ktime_t now;
 	int err;
 
 	if (!args->jobs.count)
@@ -883,11 +925,23 @@ pvr_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 		vms[vm_count++] = vm;
 	}
 
-	/* BOs are locked only when the VM has evicted mappings or an LRU refresh is due (pvr_vm_submit_lock()). */
+	/*
+	 * Of the BOs a VM maps, those the jobs name are locked, and the others
+	 * only when the VM has evicted mappings or an LRU refresh is due
+	 * (pvr_vm_submit_lock()).
+	 */
 	err = prepare_job_resvs_for_each(&exec, job_data, args->jobs.count,
 					 !pvr_device_is_apple(pvr_dev));
 	if (err)
 		goto out_exec_fini;
+	now = ktime_get();
+	for (u32 i = 0; i < args->jobs.count; i++) {
+		job_data[i].job->submitted = now;
+		err = pvr_vm_use_bos(job_data[i].job->ctx->vm_ctx, job_data[i].bos,
+				     job_data[i].bo_count, now);
+		if (err)
+			goto out_exec_fini;
+	}
 	for (u32 i = 0; i < vm_count; i++) {
 		err = pvr_vm_validate(vms[i], &exec);
 		if (err)
