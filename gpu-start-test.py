@@ -3,6 +3,7 @@
 import glob, os, re, subprocess, sys, time
 
 NEW, OLD = 200, 5
+LIMIT_US = 90000
 P = "/sys/module/powervr/parameters/apple_settle_ms"
 BAD = re.compile(r"stuck|did not start|no alive|not reached|stayed busy|lockup|resetting|MMU fault|registers not accessed|PLL not locked", re.I)
 
@@ -59,13 +60,16 @@ finally:
     wr(P, old_ms); wr(DELAY, old_delay)
     if dbg: wr("/sys/kernel/debug/dynamic_debug/control", "module powervr func t7000_wait_* -p")
 drain()
+slow = []
 for name in ("SoC voltage manager status", "GPU PLL"):
     seen = {}
     for l in log:
         m = re.search(name + r" (0x[0-9a-f]+|0) after (\d+) us", l)
         if m: seen.setdefault(m.group(1), []).append(int(m.group(2)))
     for v, us in seen.items(): print("%s %s: %d times, longest wait %d us" % (name, v, len(us), max(us)))
-bad = [l for l in log if BAD.search(l) or "after 100 ms" in l]
+    slow += ["%s %s: %d waits ran into the 100 ms limit" % (name, v, n) for v, us in seen.items() if (n := sum(u >= LIMIT_US for u in us))]
+if not dbg: print("waits not logged: this kernel has no dynamic debug")
+bad = [l for l in log if BAD.search(l) or "after 100 ms" in l] + slow
 for l in bad[:10]: print("LOG ", l)
 if failed: print("FAIL ", failed)
 ok = not failed and not bad and b >= NEW // 2
